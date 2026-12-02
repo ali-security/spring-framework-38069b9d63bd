@@ -1,5 +1,5 @@
 /*
- * Copyright 2002-2013 the original author or authors.
+ * Copyright 2002-2014 the original author or authors.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,7 +16,10 @@
 
 package org.springframework.oxm.jaxb;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.StringReader;
 import java.io.StringWriter;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -26,14 +29,19 @@ import java.util.Collections;
 import javax.activation.DataHandler;
 import javax.activation.FileDataSource;
 import javax.xml.bind.JAXBElement;
+import javax.xml.bind.annotation.XmlElement;
 import javax.xml.bind.annotation.XmlRootElement;
 import javax.xml.bind.annotation.XmlType;
 import javax.xml.namespace.QName;
 import javax.xml.transform.Result;
+import javax.xml.transform.Source;
 import javax.xml.transform.sax.SAXResult;
+import javax.xml.transform.sax.SAXSource;
 import javax.xml.transform.stream.StreamResult;
+import javax.xml.transform.stream.StreamSource;
 
 import org.junit.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.Resource;
@@ -49,6 +57,7 @@ import org.springframework.util.FileCopyUtils;
 import org.springframework.util.ReflectionUtils;
 import org.xml.sax.Attributes;
 import org.xml.sax.ContentHandler;
+import org.xml.sax.InputSource;
 import org.xml.sax.Locator;
 
 import static org.custommonkey.xmlunit.XMLAssert.assertXMLEqual;
@@ -279,6 +288,134 @@ public class Jaxb2MarshallerTests extends AbstractMarshallerTests {
 		marshaller.marshal(object, new StreamResult(writer), mimeContainer);
 		assertTrue("No XML written", writer.toString().length() > 0);
 		verify(mimeContainer, times(3)).addAttachment(isA(String.class), isA(DataHandler.class));
+	}
+
+	// SPR-10806
+
+	@Test
+	public void unmarshalStreamSourceExternalEntities() throws Exception {
+
+		final javax.xml.bind.Unmarshaller unmarshaller = mock(javax.xml.bind.Unmarshaller.class);
+		Jaxb2Marshaller marshaller = new Jaxb2Marshaller() {
+			@Override
+			protected javax.xml.bind.Unmarshaller createUnmarshaller() {
+				return unmarshaller;
+			}
+		};
+
+		// 1. external-general-entities disabled (default)
+
+		marshaller.unmarshal(new StreamSource("1"));
+		ArgumentCaptor<SAXSource> sourceCaptor = ArgumentCaptor.forClass(SAXSource.class);
+		verify(unmarshaller).unmarshal(sourceCaptor.capture());
+
+		SAXSource result = sourceCaptor.getValue();
+		assertEquals(false, result.getXMLReader().getFeature("http://xml.org/sax/features/external-general-entities"));
+
+		// 2. external-general-entities enabled
+
+		reset(unmarshaller);
+		marshaller.setProcessExternalEntities(true);
+
+		marshaller.unmarshal(new StreamSource("1"));
+		verify(unmarshaller).unmarshal(sourceCaptor.capture());
+
+		result = sourceCaptor.getValue();
+		assertEquals(true, result.getXMLReader().getFeature("http://xml.org/sax/features/external-general-entities"));
+	}
+
+	// SPR-10806
+
+	@Test
+	public void unmarshalSaxSourceExternalEntities() throws Exception {
+
+		final javax.xml.bind.Unmarshaller unmarshaller = mock(javax.xml.bind.Unmarshaller.class);
+		Jaxb2Marshaller marshaller = new Jaxb2Marshaller() {
+			@Override
+			protected javax.xml.bind.Unmarshaller createUnmarshaller() {
+				return unmarshaller;
+			}
+		};
+
+		// 1. external-general-entities disabled (default)
+
+		marshaller.unmarshal(new SAXSource(new InputSource("1")));
+		ArgumentCaptor<SAXSource> sourceCaptor = ArgumentCaptor.forClass(SAXSource.class);
+		verify(unmarshaller).unmarshal(sourceCaptor.capture());
+
+		SAXSource result = sourceCaptor.getValue();
+		assertEquals(false, result.getXMLReader().getFeature("http://xml.org/sax/features/external-general-entities"));
+
+		// 2. external-general-entities enabled
+
+		reset(unmarshaller);
+		marshaller.setProcessExternalEntities(true);
+
+		marshaller.unmarshal(new SAXSource(new InputSource("1")));
+		verify(unmarshaller).unmarshal(sourceCaptor.capture());
+
+		result = sourceCaptor.getValue();
+		assertEquals(true, result.getXMLReader().getFeature("http://xml.org/sax/features/external-general-entities"));
+	}
+
+	@Test
+	public void unmarshalWithExternalEntitiesNotResolved() throws Exception {
+		File secret = File.createTempFile("secret", ".txt");
+		secret.deleteOnExit();
+		FileCopyUtils.copy("Foo Bar".getBytes("UTF-8"), secret);
+		File dtd = File.createTempFile("external", ".dtd");
+		dtd.deleteOnExit();
+		String dtdContent = "<!ENTITY % file SYSTEM \"" + secret.toURI() + "\">\n" +
+				"<!ENTITY % eval \"<!ENTITY leak '%file;'>\">\n" +
+				"%eval;\n";
+		FileCopyUtils.copy(dtdContent.getBytes("UTF-8"), dtd);
+
+		// external general entity
+		String generalEntity = "<!DOCTYPE root [<!ENTITY ext SYSTEM \"" + secret.toURI() + "\">]>" +
+				"<root><external>&ext;</external></root>";
+		// external parameter entity defining an internal general entity with the file content
+		String parameterEntity = "<!DOCTYPE root [<!ENTITY % dtd SYSTEM \"" + dtd.toURI() + "\"> %dtd;]>" +
+				"<root><external>&leak;</external></root>";
+		// external DTD subset defining an internal general entity with the file content
+		String externalDtd = "<!DOCTYPE root SYSTEM \"" + dtd.toURI() + "\">" +
+				"<root><external>&leak;</external></root>";
+
+		for (String xml : new String[] {generalEntity, parameterEntity, externalDtd}) {
+			// 1. external entities disabled (default)
+			Jaxb2Marshaller marshaller = new Jaxb2Marshaller();
+			marshaller.setClassesToBeBound(ExternalEntityElement.class);
+			marshaller.afterPropertiesSet();
+			assertExternalEntityNotResolved(marshaller, new StreamSource(new StringReader(xml)));
+			assertExternalEntityNotResolved(marshaller,
+					new StreamSource(new ByteArrayInputStream(xml.getBytes("UTF-8"))));
+			assertExternalEntityNotResolved(marshaller,
+					new SAXSource(new InputSource(new StringReader(xml))));
+
+			// 2. external entities enabled
+			marshaller.setProcessExternalEntities(true);
+			ExternalEntityElement result =
+					(ExternalEntityElement) marshaller.unmarshal(new StreamSource(new StringReader(xml)));
+			assertEquals("Foo Bar", result.external);
+		}
+	}
+
+	private void assertExternalEntityNotResolved(Jaxb2Marshaller marshaller, Source source) {
+		try {
+			ExternalEntityElement result = (ExternalEntityElement) marshaller.unmarshal(source);
+			assertFalse("External entity was resolved", "Foo Bar".equals(result.external));
+		}
+		catch (XmlMappingException ex) {
+			// expected as well: entities declared in the external DTD are not available
+		}
+	}
+
+
+	@XmlRootElement(name = "root")
+	public static class ExternalEntityElement {
+
+		@XmlElement(required = false)
+		public String external;
+
 	}
 
 	@XmlRootElement

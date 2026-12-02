@@ -16,6 +16,8 @@
 
 package org.springframework.http.converter.xml;
 
+import java.io.File;
+import java.io.IOException;
 import java.nio.charset.Charset;
 import javax.xml.bind.annotation.XmlAttribute;
 import javax.xml.bind.annotation.XmlElement;
@@ -32,9 +34,13 @@ import org.junit.Test;
 import org.springframework.aop.framework.AdvisedSupport;
 import org.springframework.aop.framework.AopProxy;
 import org.springframework.aop.framework.DefaultAopProxyFactory;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.core.io.Resource;
 import org.springframework.http.MediaType;
 import org.springframework.http.MockHttpInputMessage;
 import org.springframework.http.MockHttpOutputMessage;
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.util.FileCopyUtils;
 
 /** @author Arjen Poutsma */
 public class Jaxb2RootElementHttpMessageConverterTest {
@@ -96,6 +102,89 @@ public class Jaxb2RootElementHttpMessageConverterTest {
 	}
 
 	@Test
+	public void readXmlRootElementExternalEntityDisabled() throws Exception {
+		Resource external = new ClassPathResource("external.txt", getClass());
+		String content =  "<!DOCTYPE root [" +
+				"  <!ELEMENT external ANY >\n" +
+				"  <!ENTITY ext SYSTEM \"" + external.getURI() + "\" >]>" +
+				"  <rootElement><external>&ext;</external></rootElement>";
+		MockHttpInputMessage inputMessage = new MockHttpInputMessage(content.getBytes("UTF-8"));
+		RootElement rootElement = (RootElement) converter.read(RootElement.class, inputMessage);
+
+		assertEquals("", rootElement.external);
+	}
+
+	@Test
+	public void readXmlRootElementExternalEntityEnabled() throws Exception {
+		Resource external = new ClassPathResource("external.txt", getClass());
+		String content =  "<!DOCTYPE root [" +
+				"  <!ELEMENT external ANY >\n" +
+				"  <!ENTITY ext SYSTEM \"" + external.getURI() + "\" >]>" +
+				"  <rootElement><external>&ext;</external></rootElement>";
+		MockHttpInputMessage inputMessage = new MockHttpInputMessage(content.getBytes("UTF-8"));
+		this.converter.setProcessExternalEntities(true);
+		RootElement rootElement = (RootElement) converter.read(RootElement.class, inputMessage);
+
+		assertEquals("Foo Bar", rootElement.external);
+	}
+
+	@Test
+	public void readXmlRootElementExternalParameterEntityDisabled() throws Exception {
+		File dtd = createExternalEntityDtd();
+		String content = "<!DOCTYPE root [" +
+				"  <!ENTITY % dtd SYSTEM \"" + dtd.toURI() + "\" >\n" +
+				"  %dtd; ]>" +
+				"  <rootElement><external>&leak;</external></rootElement>";
+
+		assertExternalEntityNotResolved(content);
+
+		this.converter.setProcessExternalEntities(true);
+		RootElement rootElement = (RootElement) converter.read(RootElement.class,
+				new MockHttpInputMessage(content.getBytes("UTF-8")));
+		assertEquals("Foo Bar", rootElement.external);
+	}
+
+	@Test
+	public void readXmlRootElementExternalDtdDisabled() throws Exception {
+		File dtd = createExternalEntityDtd();
+		String content = "<!DOCTYPE rootElement SYSTEM \"" + dtd.toURI() + "\">" +
+				"<rootElement><external>&leak;</external></rootElement>";
+
+		assertExternalEntityNotResolved(content);
+
+		this.converter.setProcessExternalEntities(true);
+		RootElement rootElement = (RootElement) converter.read(RootElement.class,
+				new MockHttpInputMessage(content.getBytes("UTF-8")));
+		assertEquals("Foo Bar", rootElement.external);
+	}
+
+	/**
+	 * Create an external DTD that reads "external.txt" through parameter entities
+	 * into the internal general entity {@code leak}.
+	 */
+	private File createExternalEntityDtd() throws IOException {
+		Resource external = new ClassPathResource("external.txt", getClass());
+		String dtdContent = "<!ENTITY % file SYSTEM \"" + external.getURI() + "\">\n" +
+				"<!ENTITY % eval \"<!ENTITY leak '%file;'>\">\n" +
+				"%eval;\n";
+		File dtd = File.createTempFile("external", ".dtd");
+		dtd.deleteOnExit();
+		FileCopyUtils.copy(dtdContent.getBytes("UTF-8"), dtd);
+		return dtd;
+	}
+
+	private void assertExternalEntityNotResolved(String content) throws Exception {
+		MockHttpInputMessage inputMessage = new MockHttpInputMessage(content.getBytes("UTF-8"));
+		try {
+			RootElement rootElement = (RootElement) converter.read(RootElement.class, inputMessage);
+			assertFalse("External entity was resolved", "Foo Bar".equals(rootElement.external));
+		}
+		catch (HttpMessageNotReadableException ex) {
+			// expected as well: entities declared in the external DTD are not available
+		}
+	}
+
+	@Test
 	public void writeXmlRootElement() throws Exception {
 		MockHttpOutputMessage outputMessage = new MockHttpOutputMessage();
 		converter.write(rootElement, null, outputMessage);
@@ -120,6 +209,9 @@ public class Jaxb2RootElementHttpMessageConverterTest {
 
 		@XmlElement
 		public Type type = new Type();
+
+		@XmlElement(required=false)
+		public String external;
 
 	}
 
